@@ -37,6 +37,9 @@ r = c.get(asm["authorization_endpoint"], params={
     "response_type": "code", "client_id": cid, "redirect_uri": "https://example.com/cb", "code_challenge": ch,
     "code_challenge_method": "S256", "state": "xyz", "resource": f"{BASE}/mcp"})
 req = r.headers["location"].split("req=")[1]
+page = c.get(f"{BASE}/login", params={"req": req})
+check("consent page names the redirect host and can't be framed",
+      "example.com" in page.text and page.headers.get("x-frame-options") == "DENY")
 check("wrong passphrase is refused", c.post(f"{BASE}/login", data={"req": req, "passphrase": "wrong"}).status_code == 401)
 r = c.post(f"{BASE}/login", data={"req": req, "passphrase": PW})
 check("right passphrase redirects with a code", r.status_code == 302 and "code=" in r.headers.get("location", ""))
@@ -99,6 +102,10 @@ if MODE == "sandbox":
     blocked("read ../ is blocked", "read_file", path="../state/passphrase")
     blocked("read /etc/passwd is blocked", "read_file", path="/etc/passwd")
     blocked("write ../escape is blocked", "write_file", path="../escape.txt", content="x")
+    call("run_command", command="mkdir -p links && ln -sf /etc/passwd links/passwd")
+    err, text = call("search", pattern="^root:", path="links")
+    check("search doesn't follow a symlink out of the workspace", "root:" not in text)
+    call("run_command", command="rm -rf links")
     works("no network by default", "run_command", "no-net", command="curl -s -m 5 https://example.com >/dev/null && echo net || echo no-net")
 
 elif MODE == "full":
@@ -113,6 +120,15 @@ elif MODE == "full":
     blocked("server folder is hidden", "list_files", path=REPO)
     blocked("/proc/self/cwd trick is blocked", "read_file", path="/proc/self/cwd/state/passphrase")
     blocked("~/.cloudflared is hidden", "read_file", path="~/.cloudflared/cert.pem")
+    blocked("~/.config/fatypc (service env, bridge Chrome profile) is hidden", "list_files", path="~/.config/fatypc")
+    links = "/tmp/fatypc-e2e-links"
+    call("run_command", command=f"rm -rf {links} && mkdir -p {links} && ln -s {REPO}/state/passphrase {links}/p", cwd="/tmp")
+    err, text = call("search", pattern=".", path=links)
+    check("search doesn't follow a symlink into a hidden folder", PW not in text)
+    call("run_command", command=f"rm -rf {links}", cwd="/tmp")
+    blocked("~/.local/bin is read-only", "write_file", path="~/.local/bin/fatypc-e2e", content="x")
+    works("shell can't write ~/.local/bin", "run_command", "denied", cwd="/tmp",
+          command="f=~/.local/bin/.fatypc-e2e; touch $f 2>/dev/null && rm -f $f && echo WROTE || echo denied")
     blocked("systemd user units are read-only", "write_file", path="~/.config/systemd/user/evil.service", content="x")
     blocked(".ssh is read-only", "write_file", path="~/.ssh/authorized_keys", content="x")
     works("shell can't see the server folder", "run_command", "no-access",

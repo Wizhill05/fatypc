@@ -102,6 +102,7 @@ Set in `~/.config/fatypc/env` (or the environment, when running by hand).
 | `STATE_DIR` | `./state` | Passphrase and OAuth tokens (mode 600) |
 | `FATYPC_HIDDEN` | | Extra paths, colon-separated, to hide from the model |
 | `FATYPC_READONLY` | | Extra paths, colon-separated, the model may read but not write |
+| `FATYPC_WRITABLE` | | Default read-only paths to give back, colon-separated (e.g. `~/.cargo/bin` so `cargo install` works). Each one is a place the model can plant a program you later run |
 | `PATH` | your shell's, at install | `PATH` for commands the model runs |
 
 ## Security
@@ -110,11 +111,16 @@ What it does:
 
 - OAuth 2.1 with dynamic client registration and PKCE. Logging in needs the passphrase in `state/passphrase`. Wrong guesses are rate limited (5 per attempt, 10 per 15 minutes overall, then locked). Access tokens last 7 days, refresh tokens 30.
 - In full mode, commands run under `bwrap` with `no_new_privs`, so there is no sudo or setuid escalation, in their own PID namespace (they can't see or signal the server) and without nested user namespaces (they can't undo the mounts).
-- Hidden from both the file tools and the shell: this repo's folder (so the passphrase, tokens and server code), `~/.cloudflared`, `/run/user/<uid>` (the systemd and D-Bus sockets), and the Docker and LXD sockets.
-- Read-only: `~/.config/systemd`, `~/.ssh`, and the shell startup files (`.bashrc`, `.profile`, and friends), so the model can't plant something that later runs outside the protections.
+- Hidden from both the file tools and the shell: this repo's folder and `STATE_DIR` (so the passphrase, tokens and server code), `~/.config/fatypc` (the service's env file and the bridge's Chrome profile), `~/.cloudflared`, `/run/user/<uid>` (the systemd and D-Bus sockets), and the Docker and LXD sockets.
+- Read-only, so the model can't plant something that later runs outside the protections: `~/.config/systemd`, `~/.config/environment.d`, `~/.config/autostart`, `~/.ssh`, `~/.gitconfig` and `~/.config/git`, bash, zsh and fish startup files, X session files, `~/.local/bin`, `~/bin`, and every folder inside your home that is on the service's `PATH` (`~/.cargo/bin`, `~/.bun/bin`, ...). So `pip install --user`, `uv tool install`, `cargo install` and similar can't add commands there; give a folder back with `FATYPC_WRITABLE` if you accept that. The folders above protected paths are mount points inside the sandbox, so they can't be renamed to move a protection out of the way.
+- The server runs `bwrap`, `systemd-run`, `systemctl` and `journalctl` from root-owned system folders only, never from its `PATH` (which usually starts with `~/.local/bin`).
+- The file tools don't follow symlinks to files and check the file they actually opened, so a symlink or a folder swapped for one mid-call can't reach a hidden or read-only path (or, in sandboxed mode, anything outside the folder).
 - `/proc`, `/sys` and `/dev` are off limits to the file tools.
+- The consent page shows which client is asking and the host that receives the access, and can't be framed. Registration is open (chat apps need it), so anyone can send you a link to this page: only enter the passphrase when you started the connection yourself.
 
-What it does not do. In full mode the model can read everything else your user can: browser profiles and cookies, API keys and tokens in your home folder, git credentials, other projects. Anything it reads can end up in the chat provider's logs. It can also delete or overwrite anything you can. Text in files or on web pages the model reads can try to steer it (prompt injection). So:
+What it does not do. Commands with network access (full mode, or `ALLOW_NETWORK=1`) share the machine's network, **including localhost**: every service listening on `127.0.0.1` is reachable. If you use the Gemini bridge on the same machine, that includes its Chrome DevTools port (`GEMINI_CDP_PORT`, default 9226) and agent-browser's daemon, which give full control of the bridge browser and the Google account signed in to it, and through Chrome's downloads, a way to write files outside the sandbox. Isolating localhost needs a separate network namespace with user-mode networking (for example `pasta` from passt), which fatypc doesn't set up yet. Until then, run the bridge's Chrome on a different machine from the server (another user account doesn't help: localhost is shared), or accept that the model can drive it.
+
+In full mode the model can read everything else your user can: browser profiles and cookies, API keys and tokens in your home folder, git credentials, other projects. Anything it reads can end up in the chat provider's logs. It can also delete or overwrite anything you can. Text in files or on web pages the model reads can try to steer it (prompt injection). So:
 
 - Use a VM, a spare machine or a separate user account. Don't keep secrets you care about in that user's home.
 - Add secret locations to `FATYPC_HIDDEN`.

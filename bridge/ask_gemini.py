@@ -28,6 +28,7 @@ Using a browser your own way: --print-prompt just prints the prompt to paste int
 you wait for DIR/.gemini/answers/qN.md yourself.
 """
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -36,6 +37,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -69,24 +71,115 @@ def log(msg: str) -> None:
     print(f"[ask-gemini {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
 
 
+# ---------------------------------------------------------------- files under <project>/.gemini
+# Gemini can write to the project, so it can plant symlinks in .gemini. This command runs outside
+# fatypc's sandbox, so it never follows one: every file is opened through folder descriptors with
+# O_NOFOLLOW. Otherwise a planted answers/qN.md -> ~/.config/autostart/x.desktop would make the
+# chat-reply fallback below write Gemini's text to a file that runs at your next login.
+
+
+def _dir(project: Path, *parts: str, create: bool = False) -> int:
+    fd = os.open(project, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in parts:
+            if create:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            try:
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise RuntimeError(f"{project / Path(*parts)} must be a plain folder, not a symlink or file; "
+                                       "remove it and try again") from e
+                raise
+            os.close(fd)
+            fd = nfd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_in(project: Path, rel: str) -> str | None:
+    """Text of project/rel, or None if it doesn't exist."""
+    *dirs, name = rel.split("/")
+    try:
+        dfd = _dir(project, *dirs)
+    except FileNotFoundError:
+        return None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise RuntimeError(f"can't read {project / rel}: {e.strerror} (a symlink there isn't followed)") from e
+    finally:
+        os.close(dfd)
+    with open(fd, encoding="utf-8", errors="replace") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RuntimeError(f"{project / rel} is not a regular file")
+        os.set_blocking(fd, True)
+        return f.read()
+
+
+def write_in(project: Path, rel: str, text: str) -> None:
+    """Atomically replace project/rel (a symlink in its place is replaced, not followed)."""
+    *dirs, name = rel.split("/")
+    dfd = _dir(project, *dirs, create=True)
+    try:
+        tmp = f".{name}.{os.getpid()}.tmp"
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=dfd)
+        with open(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
+def unlink_in(project: Path, rel: str) -> None:
+    *dirs, name = rel.split("/")
+    dfd = _dir(project, *dirs)
+    try:
+        os.unlink(name, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
+def list_in(project: Path, rel: str) -> list[str]:
+    dfd = _dir(project, *rel.split("/"))
+    try:
+        return os.listdir(dfd)
+    finally:
+        os.close(dfd)
+
+
 @contextmanager
-def locked(d: Path):
-    with open(d / ".bridge.lock", "a+") as f:
+def locked(project: Path):
+    dfd = _dir(project, ".gemini", create=True)
+    try:
+        fd = os.open(".bridge.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    with open(fd, "a+") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         yield
 
 
-def load(d: Path) -> dict:
+def load(project: Path) -> dict:
     try:
-        return json.loads((d / "bridge.json").read_text())
-    except (OSError, ValueError):
+        return json.loads(read_in(project, ".gemini/bridge.json") or "{}")
+    except ValueError:
         return {}
 
 
-def save(d: Path, st: dict) -> None:
-    tmp = d / "bridge.json.tmp"
-    tmp.write_text(json.dumps(st, indent=1))
-    os.replace(tmp, d / "bridge.json")
+def save(project: Path, st: dict) -> None:
+    write_in(project, ".gemini/bridge.json", json.dumps(st, indent=1))
 
 
 def alive(s: dict, now: float) -> bool:
@@ -300,11 +393,19 @@ def main() -> int:
         ap.error(f"{project} is not a folder")
     d = project / ".gemini"
     for sub in ("questions", "answers"):
-        (d / sub).mkdir(parents=True, exist_ok=True)
-    exclude = project / ".git" / "info" / "exclude"
-    if exclude.parent.is_dir() and "/.gemini/questions/" not in (exclude.read_text() if exclude.exists() else ""):
-        with open(exclude, "a") as f:
-            f.write("\n# ask-gemini bridge\n/.gemini/questions/\n/.gemini/answers/\n/.gemini/bridge.json*\n/.gemini/.bridge.lock\n")
+        os.close(_dir(project, ".gemini", sub, create=True))
+    try:
+        if "/.gemini/questions/" not in (read_in(project, ".git/info/exclude") or ""):
+            dfd = _dir(project, ".git", "info")
+            try:
+                fd = os.open("exclude", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             0o644, dir_fd=dfd)
+            finally:
+                os.close(dfd)
+            with open(fd, "a") as f:
+                f.write("\n# ask-gemini bridge\n/.gemini/questions/\n/.gemini/answers/\n/.gemini/bridge.json*\n/.gemini/.bridge.lock\n")
+    except (OSError, RuntimeError):
+        pass  # no plain .git/info folder (not a repo, or a worktree where .git is a file)
 
     br = Browser(project)
     t0 = time.time()
@@ -314,22 +415,22 @@ def main() -> int:
                          "deadline": time.time() + a.window * 60, "heartbeat": 0}
         st.setdefault("delivered", []).append(qid)
 
-    with locked(d):
-        st = load(d)
-        nums = [int(m.group(1)) for p in (d / "questions").glob("q*.md") if (m := re.fullmatch(r"q(\d+)\.md", p.name))]
+    with locked(project):
+        st = load(project)
+        nums = [int(m.group(1)) for n in list_in(project, ".gemini/questions") if (m := re.fullmatch(r"q(\d+)\.md", n))]
         qid = f"q{max(nums + [st.get('next', 1) - 1]) + 1}"
         st["next"] = int(qid[1:]) + 1
-        (d / "questions" / f"{qid}.md").write_text(question + "\n")
+        write_in(project, f".gemini/questions/{qid}.md", question + "\n")
         fresh = a.new or not alive(st.get("session"), time.time())
         if fresh and a.inbox_only:
-            (d / "questions" / f"{qid}.md").unlink()
+            unlink_in(project, f".gemini/questions/{qid}.md")
             st["next"] = int(qid[1:])
-            save(d, st)
+            save(project, st)
             log("no open Gemini session for this project (--inbox-only)")
             return 4
         if fresh:
             new_session(st, qid)
-        save(d, st)
+        save(project, st)
 
     if a.print_prompt:
         print(prompt_text(project, qid, question, a.window))
@@ -339,44 +440,45 @@ def main() -> int:
     if fresh:
         log(f"{qid}: opening a new Gemini chat for {project}")
         url = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account)
-        with locked(d):
-            st = load(d)
+        with locked(project):
+            st = load(project)
             st["session"]["chat"] = url
-            save(d, st)
+            save(project, st)
         log(f"chat: {url}")
     else:
         log(f"{qid}: queued for the open Gemini session ({st['session'].get('chat', '')})")
 
-    answer = d / "answers" / f"{qid}.md"
+    answer = d / "answers" / f"{qid}.md"   # for messages; read and written via answer_rel
+    answer_rel = f".gemini/answers/{qid}.md"
     last_size, last_check, restarted, idle_checks = -1, 0.0, False, 0
     while time.time() - t0 < a.timeout:
-        if answer.exists():
-            size = answer.stat().st_size
-            if size and size == last_size:
+        text = read_in(project, answer_rel)
+        if text is not None:
+            if text and len(text) == last_size:
                 log(f"{qid}: answered after {time.time() - t0:.0f}s")
-                print(answer.read_text())
+                print(text)
                 return 0
-            last_size = size
+            last_size = len(text)
         elif a.inbox_only and time.time() - last_check > 15:
             last_check = time.time()
-            with locked(d):
-                st = load(d)
+            with locked(project):
+                st = load(project)
             s = st.get("session") or {}
             if qid not in st.get("delivered", []) and not alive(s, time.time()):
                 log(f"{qid}: the Gemini session stopped waiting before picking this up (--inbox-only)")
                 return 4
         elif not a.inbox_only and time.time() - last_check > 15:
             last_check = time.time()
-            with locked(d):
-                st = load(d)
+            with locked(project):
+                st = load(project)
                 s = st.get("session") or {}
                 delivered = qid in st.get("delivered", [])
             url = br.run("get", "url", check=False)
             if re.search(r"/app/[0-9a-f]+", url) and s.get("chat") != url and s.get("chat", "").rstrip("/").endswith("/app"):
-                with locked(d):          # the chat got its permanent URL after we started
-                    st = load(d)
+                with locked(project):          # the chat got its permanent URL after we started
+                    st = load(project)
                     st["session"]["chat"] = s["chat"] = url
-                    save(d, st)
+                    save(project, st)
                 log(f"chat: {url}")
             on_chat = bool(s.get("chat")) and url == s["chat"]
             if on_chat:
@@ -388,7 +490,7 @@ def main() -> int:
                 ended = idle_checks >= 2 and time.time() - s.get("started", 0) > 60
             else:   # can't see the chat tab; judge by Gemini's heartbeat instead
                 ended = not delivered and not alive(s, time.time())
-            if ended and not answer.exists():
+            if ended and read_in(project, answer_rel) is None:
                 # The Gemini turn has ended without writing the answer file.
                 reply = br.last_reply().strip()
                 no_tools = bool(NO_TOOLS.search(reply[:600]))
@@ -396,25 +498,25 @@ def main() -> int:
                     log(f"{qid}: Gemini says it has no tools in that chat: {reply[:160]!r}")
                 if delivered and reply and not no_tools and "Let Gemini use" not in reply:
                     log(f"{qid}: Gemini ended its turn without writing the file; using its chat reply")
-                    answer.write_text(reply + "\n")
+                    write_in(project, answer_rel, reply + "\n")
                     continue
                 if restarted and no_tools:
                     log(f"{qid}: a new chat didn't help either; Gemini's tool-call quota is probably used up. Try later.")
                     return 3
                 if not restarted:
                     restarted = True
-                    with locked(d):
-                        st = load(d)
+                    with locked(project):
+                        st = load(project)
                         if qid in st.get("delivered", []):
                             st["delivered"].remove(qid)
                         new_session(st, qid)
-                        save(d, st)
+                        save(project, st)
                     log(f"{qid}: the Gemini session has ended; opening a new chat")
                     url = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account)
-                    with locked(d):
-                        st = load(d)
+                    with locked(project):
+                        st = load(project)
                         st["session"]["chat"] = url
-                        save(d, st)
+                        save(project, st)
                     log(f"chat: {url}")
         time.sleep(1.5)
     log(f"{qid}: no answer within {a.timeout}s; it may still arrive at {answer}")

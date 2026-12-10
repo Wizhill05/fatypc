@@ -31,7 +31,8 @@ mkdir -p "$CONF" "$UNITS"
   echo "PORT=${PORT:-8791}"
   if [ "$MODE" = full ]; then echo "ACCESS=full"; else echo "WORKSPACE=$(realpath "$MODE")"; echo "#ALLOW_NETWORK=1"; fi
   echo "#FATYPC_HIDDEN=~/.config/some-secret:~/.password-store"
-  echo "#FATYPC_READONLY=~/.gitconfig"
+  echo "#FATYPC_READONLY=~/.npmrc"
+  echo "#FATYPC_WRITABLE=~/.cargo/bin"
   # Commands run by the model use this PATH (systemd's default one is minimal).
   echo "PATH=$PATH"
 } > "$CONF/env"

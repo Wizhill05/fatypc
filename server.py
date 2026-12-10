@@ -17,9 +17,12 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
+import stat
 import subprocess
 import time
+import urllib.parse
 from pathlib import Path
 
 from pydantic import AnyUrl
@@ -70,26 +73,85 @@ PASSPHRASE = PASSPHRASE_FILE.read_text().strip()
 # ------------------------------------------------ protection of the server itself (full mode)
 # The model must not be able to change its own server, credentials or anything that later runs
 # outside the sandbox. HIDDEN: invisible to commands and file tools. READONLY: visible, not writable.
-UID = os.getuid()
-HIDDEN = [str(HERE), os.path.join(HOME, ".cloudflared"), f"/run/user/{UID}", "/run/docker.sock",
-          "/var/lib/lxd/unix.socket", "/var/snap/lxd/common/lxd/unix.socket"]
-# Extra protected paths, colon-separated (for example your tunnel credentials or a password store).
-HIDDEN += [os.path.expanduser(p) for p in os.environ.get("FATYPC_HIDDEN", "").split(":") if p]
-READONLY = [os.path.join(HOME, p) for p in (
-    ".config/systemd", ".ssh", ".bashrc", ".profile", ".bash_profile", ".bash_login", ".bash_logout",
-    ".bash_aliases", ".local/bin/env")]
-READONLY += [os.path.expanduser(p) for p in os.environ.get("FATYPC_READONLY", "").split(":") if p]
-NO_FILE_TOOLS = ["/proc", "/sys", "/dev"]  # pseudo-filesystems (e.g. /proc/self/mem) are off limits
-HIDDEN = [os.path.realpath(p) for p in HIDDEN]
-READONLY = [os.path.realpath(p) for p in READONLY]
-
-
 def _under(path: str, roots: list[str]) -> bool:
     return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
 
 
+UID = os.getuid()
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+# STATE_DIR (passphrase, tokens) and ~/.config/fatypc (the service's env file, which sets PATH and
+# these protections, and the bridge's Chrome profile with its Google session) can live outside HERE.
+HIDDEN = [str(HERE), str(STATE_DIR), os.path.join(CONFIG_HOME, "fatypc"), os.path.join(HOME, ".cloudflared"),
+          f"/run/user/{UID}", "/run/docker.sock", "/var/lib/lxd/unix.socket", "/var/snap/lxd/common/lxd/unix.socket"]
+# Extra protected paths, colon-separated (for example your tunnel credentials or a password store).
+HIDDEN += [os.path.expanduser(p) for p in os.environ.get("FATYPC_HIDDEN", "").split(":") if p]
+# Places whose contents later run outside the sandbox: login and shell startup files, the session's
+# autostart and environment, git's global config (hooks, aliases, pager), and folders on PATH.
+READONLY = [os.path.join(HOME, p) for p in (
+    ".config/systemd", ".config/environment.d", ".config/autostart", ".config/plasma-workspace/env",
+    ".config/fish", ".config/git", ".gitconfig", ".ssh", ".pam_environment", ".local/bin", "bin",
+    ".bashrc", ".profile", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
+    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout",
+    ".xprofile", ".xinitrc", ".xsession", ".xsessionrc")]
+# Folders on the service's PATH inside home (~/.local/bin, ~/.cargo/bin, ...): a program planted there
+# runs unsandboxed the next time you or your coding agent runs a command by that name.
+READONLY += [d for d in os.environ.get("PATH", "").split(":") if d and _under(os.path.realpath(d), [HOME])]
+READONLY += [os.path.expanduser(p) for p in os.environ.get("FATYPC_READONLY", "").split(":") if p]
+# Default read-only paths you choose to give back (e.g. ~/.cargo/bin for `cargo install`), colon-separated.
+WRITABLE = [os.path.realpath(os.path.expanduser(p)) for p in os.environ.get("FATYPC_WRITABLE", "").split(":") if p]
+READONLY = [p for p in READONLY if os.path.realpath(p) not in WRITABLE]
+NO_FILE_TOOLS = ["/proc", "/sys", "/dev"]  # pseudo-filesystems (e.g. /proc/self/mem) are off limits
+HIDDEN = [os.path.realpath(p) for p in HIDDEN]
+HIDDEN = sorted({p for p in HIDDEN if not any(q != p and _under(p, [q]) for q in HIDDEN)})
+READONLY = list(dict.fromkeys(p for p in map(os.path.realpath, READONLY) if not _under(p, HIDDEN)))
+if FULL:  # a missing folder can't be mounted read-only, so the model could create it
+    for p in (".config/systemd/user", ".config/autostart", ".config/environment.d"):
+        os.makedirs(os.path.join(HOME, p), mode=0o700, exist_ok=True)
+
+
+def _guarded_ancestors(paths: list[str]) -> list[str]:
+    """Folders above protected paths that the model could rename to move a protection out of the way
+    (mv ~/.config ~/x, then recreate ~/.config/systemd/user/...). A mount point can't be renamed,
+    so the sandbox binds each of them onto itself."""
+    out: set[str] = set()
+    for p in paths:
+        if not os.path.lexists(p):
+            continue
+        a = os.path.dirname(p)
+        while a != "/" and os.access(os.path.dirname(a), os.W_OK):
+            out.add(a)
+            a = os.path.dirname(a)
+    return sorted(out, key=lambda a: a.count("/"))
+
+
+# ------------------------------------------------ programs the server itself runs, outside the sandbox
+# Never looked up on the service's PATH: it usually starts with folders the model can write
+# (~/.local/bin), and a planted `bwrap` there would run unsandboxed on the next command.
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def system_binary(name: str) -> str:
+    """First `name` in SYSTEM_PATH that, with every folder above it, is root-owned and not
+    group/world-writable."""
+    for d in SYSTEM_PATH.split(":"):
+        found = shutil.which(name, path=d)
+        if not found:
+            continue
+        real = os.path.realpath(found)
+        if all(os.stat(p).st_uid == 0 and not os.stat(p).st_mode & 0o022
+               for p in (real, *map(str, Path(real).parents))):
+            return real
+    raise SystemExit(f"fatypc: no root-owned '{name}' found in {SYSTEM_PATH}")
+
+
+BWRAP = system_binary("bwrap")
+if FULL:
+    SYSTEMCTL, SYSTEMD_RUN, JOURNALCTL = map(system_binary, ("systemctl", "systemd-run", "journalctl"))
+
+
 FAIL_WINDOW, FAIL_LIMIT = 900, 10  # global lockout: 10 wrong passphrases in 15 min locks login
 FAILED_AT: list[float] = []
+MAX_CLIENTS, MAX_PENDING = 100, 100  # anyone can register clients and start logins; keep both bounded
 
 
 # ---------------------------------------------------------------- OAuth provider
@@ -130,12 +192,27 @@ class Provider:
         return self.clients.get(client_id)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        # Registration is open to anyone, so cap it: drop the oldest clients that hold no tokens.
+        if len(self.clients) >= MAX_CLIENTS:
+            live = {t.client_id for t in (*self.access.values(), *self.refresh.values())}
+            idle = sorted((c for c in self.clients if c not in live),
+                          key=lambda c: self.clients[c].client_id_issued_at or 0)
+            for cid in idle[:len(self.clients) - MAX_CLIENTS + 1]:
+                del self.clients[cid]
         self.clients[client_info.client_id] = client_info
         self._save()
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+        now = time.time()
+        for k in [k for k, v in self.pending.items() if v[2] < now]:
+            self.pending.pop(k)
+            self.failures.pop(k, None)
+        while len(self.pending) >= MAX_PENDING:
+            k = next(iter(self.pending))
+            self.pending.pop(k)
+            self.failures.pop(k, None)
         req = secrets.token_urlsafe(24)
-        self.pending[req] = (client.client_id, params, time.time() + 600)
+        self.pending[req] = (client.client_id, params, now + 600)
         return f"{PUBLIC_URL}/login?req={req}"
 
     async def load_authorization_code(self, client, authorization_code: str):
@@ -225,10 +302,28 @@ input,button{{font:inherit;padding:.6rem;width:100%;box-sizing:border-box;margin
 button{{background:#eee;color:#111;cursor:pointer}}.err{{color:#f77}}</style>
 <h2>Authorize fatypc</h2>
 <p>{scope}</p>
+<p>Client <b>{client}</b> asked for this, and the access is sent to <b>{host}</b>.
+Only continue if you just added or reconnected this server in your chat app yourself.</p>
 {error}
 <form method=post><input type=hidden name=req value="{req}">
 <input type=password name=passphrase placeholder="Passphrase" autofocus required>
 <button>Authorize</button></form>"""
+
+
+# The page takes a passphrase that grants machine access: no framing, caching or referrer leaks.
+PAGE_HEADERS = {"X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"}
+
+
+def login_page(req: str, error: str = "", status: int = 200) -> HTMLResponse:
+    # Anyone can register a client and send you a link to this page, so show who gets the access.
+    client_id, params, _ = provider.pending[req]
+    client = provider.clients.get(client_id)
+    name = (client.client_name if client else None) or client_id
+    host = urllib.parse.urlsplit(str(params.redirect_uri)).hostname or str(params.redirect_uri)
+    body = LOGIN_PAGE.format(req=html.escape(req), error=error, scope=SCOPE_NOTE,
+                             client=html.escape(name[:100]), host=html.escape(host))
+    return HTMLResponse(body, status, headers=PAGE_HEADERS)
 
 
 @mcp.custom_route("/login", methods=["GET", "POST"])
@@ -237,7 +332,7 @@ async def login(request: Request) -> Response:
         req = request.query_params.get("req", "")
         if req not in provider.pending:
             return HTMLResponse("Authorization request expired. Start again from your chat app.", 400)
-        return HTMLResponse(LOGIN_PAGE.format(req=html.escape(req), error="", scope=SCOPE_NOTE))
+        return login_page(req)
 
     form = await request.form()
     req = str(form.get("req", ""))
@@ -258,9 +353,13 @@ async def login(request: Request) -> Response:
             provider.pending.pop(req, None)
             return HTMLResponse("Too many attempts. Start again from your chat app.", 403)
         await asyncio.sleep(1)
-        return HTMLResponse(LOGIN_PAGE.format(req=html.escape(req), error='<p class=err>Wrong passphrase.</p>', scope=SCOPE_NOTE), 401)
+        if req not in provider.pending:  # pruned while we slept
+            return HTMLResponse("Authorization request expired. Start again from your chat app.", 400)
+        return login_page(req, '<p class=err>Wrong passphrase.</p>', 401)
 
     provider.pending.pop(req, None)
+    provider.failures.pop(req, None)
+    provider.codes = {k: v for k, v in provider.codes.items() if v.expires_at > now}
     code = secrets.token_urlsafe(32)
     provider.codes[code] = AuthorizationCode(
         code=code,
@@ -284,24 +383,63 @@ async def health(_: Request) -> Response:
 # ---------------------------------------------------------------- path confinement
 
 
-def resolve(path: str, write: bool = False) -> str:
-    """Map a model-supplied path to a real path the model may use, or raise."""
+def check(full: str, path: str, write: bool = False) -> str:
+    """Raise unless the model may use this real (symlink-free) path."""
     if FULL:
-        full = os.path.realpath(os.path.join(HOME, os.path.expanduser((path or ".").strip())))
         if _under(full, HIDDEN + NO_FILE_TOOLS):
             raise ValueError(f"'{path}' is protected and not accessible")
         if write and _under(full, READONLY):
             raise ValueError(f"'{path}' is protected and read-only")
-        return full
+    elif full != ROOT and not full.startswith(ROOT + os.sep):
+        raise ValueError(f"'{path}' is outside the workspace")
+    return full
+
+
+def allowed(full: str, write: bool = False) -> bool:
+    try:
+        check(full, full, write)
+        return True
+    except ValueError:
+        return False
+
+
+def resolve(path: str, write: bool = False) -> str:
+    """Map a model-supplied path to a real path the model may use, or raise. Open the result with
+    open_checked(): the model can change what the path points to after this check."""
+    if FULL:
+        full = os.path.realpath(os.path.join(HOME, os.path.expanduser((path or ".").strip())))
+        return check(full, path, write)
     p = (path or ".").strip()
     if p == SANDBOX_PATH or p.startswith(SANDBOX_PATH + "/"):
         p = p[len(SANDBOX_PATH):].lstrip("/") or "."
     elif os.path.isabs(p):
         raise ValueError(f"Absolute paths must be under {SANDBOX_PATH}")
     full = os.path.realpath(os.path.join(ROOT, p))  # follows symlinks, including dangling ones
-    if full != ROOT and not full.startswith(ROOT + os.sep):
-        raise ValueError(f"'{path}' is outside the workspace")
-    return full
+    return check(full, path, write)
+
+
+def _fd_path(fd: int) -> str:
+    return os.readlink(f"/proc/self/fd/{fd}")
+
+
+def open_checked(full: str, flags: int) -> int:
+    """Open a regular file at a path from resolve(), without trusting that the path still means what
+    it did: the model can swap a folder on it for a symlink in between (a loop in run_command or
+    start_background). The folder is opened first and checked by what was actually opened; the file
+    is then opened inside that folder without following a symlink."""
+    parent, name = os.path.split(full)
+    dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        if _fd_path(dfd) != parent:
+            raise ValueError(f"'{shown(full)}' changed while it was being opened; try again")
+        fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o666, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):  # also keeps a FIFO from hanging the server
+        os.close(fd)
+        raise ValueError(f"{shown(full)} is not a regular file")
+    os.set_blocking(fd, True)
+    return fd
 
 
 def shown(full: str) -> str:
@@ -362,7 +500,7 @@ def list_files(path: str = ".", depth: int = 3) -> str:
 def read_file(path: str, offset: int = 1, limit: int = 2000) -> str:
     """Read a text file with line numbers. `offset` is the 1-based first line."""
     full = resolve(path)
-    with open(full, encoding="utf-8", errors="replace") as f:
+    with open(open_checked(full, os.O_RDONLY), encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
     start = max(offset, 1) - 1
     chunk = lines[start:start + limit]
@@ -378,7 +516,9 @@ def write_file(path: str, content: str) -> str:
     full = resolve(path, write=True)
     os.makedirs(os.path.dirname(full), exist_ok=True)
     existed = os.path.exists(full)
-    with open(full, "w", encoding="utf-8") as f:
+    fd = open_checked(full, os.O_WRONLY | os.O_CREAT)
+    os.ftruncate(fd, 0)
+    with open(fd, "w", encoding="utf-8") as f:
         f.write(content)
     return f"{'Overwrote' if existed else 'Created'} {shown(full)} ({len(content)} chars)"
 
@@ -388,15 +528,16 @@ def write_file(path: str, content: str) -> str:
 def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
     """Replace exact text in a file. old_string must match exactly once unless replace_all is true."""
     full = resolve(path, write=True)
-    with open(full, encoding="utf-8") as f:
+    with open(open_checked(full, os.O_RDWR), "r+", encoding="utf-8") as f:
         text = f.read()
-    count = text.count(old_string)
-    if not old_string or count == 0:
-        raise ValueError("old_string not found in file")
-    if count > 1 and not replace_all:
-        raise ValueError(f"old_string matches {count} times; add context or set replace_all")
-    text = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
-    with open(full, "w", encoding="utf-8") as f:
+        count = text.count(old_string)
+        if not old_string or count == 0:
+            raise ValueError("old_string not found in file")
+        if count > 1 and not replace_all:
+            raise ValueError(f"old_string matches {count} times; add context or set replace_all")
+        text = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
+        f.seek(0)
+        f.truncate()
         f.write(text)
     return f"Edited {shown(full)} ({count if replace_all else 1} replacement{'s' if replace_all and count > 1 else ''})"
 
@@ -416,9 +557,15 @@ def search(pattern: str, path: str = ".", file_glob: str = "*", max_results: int
                 continue
             fp = os.path.join(dirpath, name)
             try:
-                if os.path.getsize(fp) > 2_000_000:
-                    continue
-                with open(fp, encoding="utf-8") as f:
+                # Never follow a symlink, and check the file actually opened: a symlink the model
+                # made (ln -s ~/.ssh/id_ed25519 x) would otherwise be read here, outside its sandbox.
+                fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                with open(fd, encoding="utf-8") as f:
+                    st = os.fstat(fd)
+                    real = _fd_path(fd)
+                    if (not stat.S_ISREG(st.st_mode) or st.st_size > 2_000_000
+                            or not _under(real, [base]) or not allowed(real)):
+                        continue
                     for n, line in enumerate(f, 1):
                         if rx.search(line):
                             hits.append(f"{fp if FULL else os.path.relpath(fp, ROOT)}:{n}: {line.rstrip()[:300]}")
@@ -433,8 +580,10 @@ def full_sandbox_argv(command: str, cwd: str) -> list[str]:
     """Full mode: whole filesystem and network, but no privilege escalation (no_new_privs, so no
     sudo/setuid), protected paths hidden or read-only, no systemd/docker sockets, own PID namespace
     (cannot see or signal the server), no nested user namespaces (cannot undo the mounts)."""
-    argv = ["bwrap", "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+    argv = [BWRAP, "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
             "--unshare-user", "--disable-userns", "--unshare-pid", "--unshare-ipc", "--new-session"]
+    for a in _guarded_ancestors(HIDDEN + READONLY):
+        argv += ["--bind", a, a]
     for p in HIDDEN:
         if os.path.isdir(p):
             argv += ["--tmpfs", p]
@@ -448,7 +597,7 @@ def full_sandbox_argv(command: str, cwd: str) -> list[str]:
 
 def sandbox_argv(command: str) -> list[str]:
     argv = [
-        "bwrap",
+        BWRAP,
         "--unshare-all", "--die-with-parent", "--new-session",
         "--ro-bind", "/usr", "/usr",
         "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
@@ -507,17 +656,17 @@ if FULL:
         It runs as systemd user unit mcp-bg-<name>. Starting an existing name replaces it.
         Read output with: journalctl --user -u mcp-bg-<name> -n 50 --no-pager"""
         unit = _unit(name)
-        subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True)
-        subprocess.run(["systemctl", "--user", "reset-failed", unit], capture_output=True)
-        r = subprocess.run(["systemd-run", "--user", f"--unit={unit}", "--collect",
+        subprocess.run([SYSTEMCTL, "--user", "stop", unit], capture_output=True)
+        subprocess.run([SYSTEMCTL, "--user", "reset-failed", unit], capture_output=True)
+        r = subprocess.run([SYSTEMD_RUN, "--user", f"--unit={unit}", "--collect",
                             f"--setenv=PATH={os.environ.get('PATH', '')}",
                             *full_sandbox_argv(command, resolve(cwd))], capture_output=True, text=True)
         if r.returncode:
             raise ValueError(r.stderr.strip() or "systemd-run failed")
         time.sleep(3)
-        log = subprocess.run(["journalctl", "--user", "-u", unit, "-n", "30", "--no-pager", "-o", "cat"],
+        log = subprocess.run([JOURNALCTL, "--user", "-u", unit, "-n", "30", "--no-pager", "-o", "cat"],
                              capture_output=True, text=True).stdout
-        state = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True).stdout.strip()
+        state = subprocess.run([SYSTEMCTL, "--user", "is-active", unit], capture_output=True, text=True).stdout.strip()
         return f"{unit}: {state}\n--- first output ---\n{log[-MAX_OUTPUT:]}"
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))
@@ -525,7 +674,7 @@ if FULL:
     def stop_background(name: str) -> str:
         """Stop a process started with start_background."""
         unit = _unit(name)
-        r = subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, text=True)
+        r = subprocess.run([SYSTEMCTL, "--user", "stop", unit], capture_output=True, text=True)
         return f"Stopped {unit}" if r.returncode == 0 else r.stderr.strip()
 
 
